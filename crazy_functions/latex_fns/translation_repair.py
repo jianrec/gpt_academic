@@ -258,16 +258,35 @@ def repair_translation(project_folder, llm_kwargs, chatbot=None):
         f.write(new_tex)
 
     # <------ 重新编译 ------>
-    compile_cmd = 'pdflatex -interaction=batchmode -file-line-error merge_translate_zh.tex'
-    ok = compile_latex_with_timeout(compile_cmd, project_folder)
-    ok = compile_latex_with_timeout(compile_cmd, project_folder)
+    # 与主管线一致：检测到需要 xelatex 的宏包时必须用 xelatex，否则中文 PDF 会编译失败
+    compiler = 'pdflatex'
+    try:
+        with open(tex_path, 'r', encoding='utf-8', errors='replace') as f:
+            head = f.read(5000)
+        if any(pkg in head for pkg in ['fontspec', 'xeCJK', 'xetex', 'unicode-math', 'xltxtra', 'xunicode']):
+            compiler = 'xelatex'
+    except Exception:
+        pass
+    compile_cmd = f'{compiler} -interaction=batchmode -file-line-error merge_translate_zh.tex'
+
     pdf_path = pj(project_folder, 'merge_translate_zh.pdf')
-    if not (ok and os.path.exists(pdf_path)):
+    pdf_bak = pdf_path + '.repair_bak'
+    # compile_latex_with_timeout 不检查返回码，编译成败以"是否重新生成了PDF"为准
+    if os.path.exists(pdf_path):
+        shutil.move(pdf_path, pdf_bak)
+    compile_latex_with_timeout(compile_cmd, project_folder)
+    compile_latex_with_timeout(compile_cmd, project_folder)
+    if not os.path.exists(pdf_path):
         logger.error('补翻: 重新编译失败，回退到原始 tex')
         shutil.copyfile(bak_path, tex_path)
-        compile_latex_with_timeout(compile_cmd, project_folder)
-        compile_latex_with_timeout(compile_cmd, project_folder)
+        if os.path.exists(pdf_bak):
+            shutil.move(pdf_bak, pdf_path)
         return None
+    try:
+        if os.path.exists(pdf_bak):
+            os.remove(pdf_bak)
+    except OSError:
+        pass
 
     # <------ 更新缓存与译文库 ------>
     translation_dir = pj(project_folder, '..', 'translation')
@@ -285,9 +304,15 @@ def repair_translation(project_folder, llm_kwargs, chatbot=None):
     try:
         from toolbox import archive_translation_to_library
         if os.path.exists(translation_dir):
-            archive_translation_to_library(pj(translation_dir, 'translate_zh.pdf'))
-            if os.path.exists(pj(translation_dir, 'comparison.pdf')):
-                archive_translation_to_library(pj(translation_dir, 'comparison.pdf'))
+            src_zh = pj(translation_dir, 'translate_zh.pdf')
+            src_cmp = pj(translation_dir, 'comparison.pdf')
+        else:
+            # 上传PDF流程没有 translation 目录，直接从工作目录归档
+            src_zh = pdf_path
+            src_cmp = pj(project_folder, 'comparison.pdf')
+        archive_translation_to_library(src_zh)
+        if os.path.exists(src_cmp):
+            archive_translation_to_library(src_cmp)
     except Exception as e:
         logger.info(f'补翻: 归档失败（不影响译文）: {e}')
 
