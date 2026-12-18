@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""
+r"""
 补翻（translation repair）：
 翻译完成后扫描 merge_translate_zh.tex 中残留的未翻译英文——
   1) LLM 漏翻回退的正文段落（管线标记为 TRANSFORM 但回复里被丢掉，静默回退英文）
@@ -48,6 +48,45 @@ def _is_untranslated_prose(text):
     return not re.search(r'[一-鿿]', t)
 
 
+def _looks_english_line(line):
+    """单行是否像英文正文行：无中文、去掉命令后仍含英文单词"""
+    if re.search(r'[一-鿿]', line):
+        return False
+    t = _strip_for_check(line)
+    return bool(re.search(r'[A-Za-z]{3,}', t))
+
+
+def _protected_spans(tex):
+    """返回所有受保护环境的字符区间 [(start, end), ...]（处理嵌套并合并重叠）"""
+    spans = []
+    stack = []  # (env_name, start_index)
+    for m in re.finditer(r'\\(begin|end)\{([^}]+)\}', tex):
+        if m.group(1) == 'begin':
+            stack.append((m.group(2), m.start()))
+        else:
+            name = m.group(2)
+            idx = None
+            for j in range(len(stack) - 1, -1, -1):
+                if stack[j][0] == name:
+                    idx = j
+                    break
+            if idx is None:
+                continue
+            popped = stack[idx:]
+            del stack[idx:]
+            for env_name, st in popped:
+                if env_name in PROTECTED_ENVS:
+                    spans.append((st, m.end()))
+    spans.sort()
+    merged = []
+    for s, e in spans:
+        if merged and s <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
 def _find_targets(tex):
     """返回修复目标 [(start, end, original, kind)]，kind ∈ {'title', 'paragraph'}"""
     targets = []
@@ -63,69 +102,72 @@ def _find_targets(tex):
         targets.append((m.start(2), m.end(2), content, 'title'))
 
     # <------ 2) 未翻译的正文段落（含 ack 环境内部） ------>
-    lines = tex.split('\n')
-    maketitle_line = None
-    for i, line in enumerate(lines):
-        if '\\maketitle' in line:
-            maketitle_line = i
-            break
-    offsets = []
-    pos = 0
-    for line in lines:
-        offsets.append(pos)
-        pos += len(line) + 1
+    # 先算出受保护环境（公式/图/表/代码等）的字符区间；只在这些区间之外的文本里找英文段落，
+    # 这样夹了行内公式环境的段落不会被整段误判为"受保护"而跳过
+    spans = _protected_spans(tex)
+    gaps = []
+    last = 0
+    for s, e in spans:
+        if s > last:
+            gaps.append((last, s))
+        last = max(last, e)
+    if last < len(tex):
+        gaps.append((last, len(tex)))
 
-    env_stack = []
-    paragraphs = []  # (start_offset, end_offset, text, protected)
-    cur_start, cur_lines, cur_protected = None, [], False
-    for i, line in enumerate(lines):
-        stack_before = list(env_stack)
-        line_protected = any(e in PROTECTED_ENVS for e in stack_before)
-        # 更新环境栈（按出现顺序处理本行的 begin/end）
-        for m in re.finditer(r'\\(begin|end)\{([^}]+)\}', line):
-            if m.group(1) == 'begin':
-                env_stack.append(m.group(2))
-            elif m.group(2) in env_stack:
-                # 弹出到匹配环境为止（容错未闭合/错序），找不到则忽略
-                while env_stack and env_stack[-1] != m.group(2):
-                    env_stack.pop()
-                if env_stack:
-                    env_stack.pop()
-        if maketitle_line is not None and i <= maketitle_line:
-            # \maketitle 及之前的标题/作者区保持英文（学术惯例）
-            line_protected = True
-        if line.strip() == '':
+    maketitle_pos = tex.find('\\maketitle')
+    para_targets = []
+    for gs, ge in gaps:
+        gap = tex[gs:ge]
+        glines = gap.split('\n')
+        goffs = []
+        p = 0
+        for l in glines:
+            goffs.append(p)
+            p += len(l) + 1
+        cur_start, cur_lines = None, []
+
+        def flush():
+            nonlocal cur_start, cur_lines
             if cur_lines:
-                paragraphs.append((cur_start, offsets[i], '\n'.join(cur_lines), cur_protected))
-                cur_lines, cur_protected = [], False
-                cur_start = None
-            continue
-        if cur_start is None:
-            cur_start = offsets[i]
-        cur_lines.append(line)
-        cur_protected = cur_protected or line_protected
-    if cur_lines:
-        paragraphs.append((cur_start, len(tex), '\n'.join(cur_lines), cur_protected))
+                text = '\n'.join(cur_lines)
+                para_targets.append((cur_start, cur_start + len(text), text))
+            cur_start, cur_lines = None, []
 
-    for start, end, text, protected in paragraphs:
-        if protected:
-            continue
+        for i, line in enumerate(glines):
+            abs_line_start = gs + goffs[i]
+            if maketitle_pos >= 0 and abs_line_start <= maketitle_pos:
+                flush()
+                continue  # \maketitle 及之前的标题/作者区保持英文（学术惯例）
+            if not _looks_english_line(line):
+                flush()
+                continue
+            if cur_start is None:
+                cur_start = abs_line_start
+            cur_lines.append(line)
+        flush()
+
+    for start, end, text in para_targets:
         if re.search(r'\\(includegraphics|bibitem|bibliography)', text):
             continue
         if _is_untranslated_prose(text):
             targets.append((start, end, text, 'paragraph'))
 
+    # 去掉被段落目标完整包含的标题目标，避免同一区域重复替换
+    para_spans = [(t[0], t[1]) for t in targets if t[3] == 'paragraph']
+    targets = [t for t in targets if not (t[3] == 'title' and any(ps <= t[0] and t[1] <= pe for ps, pe in para_spans))]
+
     targets.sort(key=lambda t: t[0])
     return targets[:MAX_TARGETS]
 
 
-def _latex_sanity_ok(original, translated):
+def _latex_sanity_ok(original, translated, kind='paragraph'):
     """翻译结果的基本完整性校验：环境配对、引用数量、花括号平衡"""
     if re.search(r'[一-鿿]', translated) is None:
         return False
     if translated.strip() == original.strip():
         return False
-    if len(translated) < len(original) * 0.15 or len(translated) > len(original) * 4:
+    if kind != 'title' and (len(translated) < len(original) * 0.15 or len(translated) > len(original) * 4):
+        # 标题译文天然很短（如 Acknowledgements -> 致谢），不做长度比例校验
         return False
     for cmd in ('begin', 'end'):
         o = sorted(re.findall(rf'\\{cmd}\{{([^}}]+)\}}', original))
@@ -187,10 +229,10 @@ def repair_translation(project_folder, llm_kwargs, chatbot=None):
     for start, end, original, kind in targets:
         try:
             result = _translate_one(original, llm_kwargs, kind)
-            if not _latex_sanity_ok(original, result):
+            if not _latex_sanity_ok(original, result, kind):
                 # 重试一次
                 result = _translate_one(original, llm_kwargs, kind)
-            if _latex_sanity_ok(original, result):
+            if _latex_sanity_ok(original, result, kind):
                 replacements.append((start, end, result))
                 translated_count += 1
             else:
